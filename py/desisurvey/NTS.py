@@ -179,6 +179,62 @@ def azinrange(az, low, high):
     return (az >= low) & (az <= high)
 
 
+# Lower dome shutter, applied over the whole first segment.
+# When raised, the shutter sets a minimum POINTING (field-center) elevation.
+# The shutter top edge is at 20 deg; where the DESI beam crosses the dome slit it
+# reaches 8.5 deg below the pointing (seen from the dome center), so the beam
+# clears the shutter for pointings above 28.5 deg (dec > -30 at transit).
+# Joyce, DESI-doc-9354; geometry in DESI-doc-9055. The 8.5 deg already includes
+# the field, so no field radius is added.
+SHUTTER_CENTER_EL = 28.5
+POINTING_MARGIN_DEG = 0.5
+
+
+def shutter_raised(shutter_lower):
+    """Return True if the lower dome shutter is raised (can vignette).
+
+    The dome telemetry value is 'open' when the lower shutter is DOWN (no
+    obstruction) and 'not open' when it is raised. Any other string counts as
+    raised; None (no dome update received yet) counts as lowered.
+    """
+    if isinstance(shutter_lower, str):
+        return shutter_lower.strip().lower() != 'open'
+    return False
+
+
+def shutter_limit_ok(ha, dec, latitude, dha):
+    """Return whether each field stays above the raised lower dome shutter
+    while it tracks from hour angle ha to ha + dha.
+
+    The pointing center must stay at or above SHUTTER_CENTER_EL +
+    POINTING_MARGIN_DEG. Elevation is monotonic in abs(HA), so the segment
+    endpoints suffice.
+
+    Parameters
+    ----------
+    ha: hour angle at the start of the segment (deg), array
+    dec: declination (deg), array of same shape as ha
+    latitude: observatory latitude (deg)
+    dha: hour angle advance over the segment (deg)
+
+    Returns
+    -------
+    Boolean array of same shape as ha.
+    """
+    ha = np.asarray(ha, dtype=float)
+    dec = np.radians(np.asarray(dec, dtype=float))
+    lat = np.radians(latitude)
+
+    def elevation(h):
+        h = np.radians(h)
+        sinel = (np.sin(lat) * np.sin(dec) +
+                 np.cos(lat) * np.cos(dec) * np.cos(h))
+        return np.degrees(np.arcsin(np.clip(sinel, -1, 1)))
+
+    el_worst = np.minimum(elevation(ha), elevation(ha + dha))
+    return el_worst >= SHUTTER_CENTER_EL + POINTING_MARGIN_DEG
+
+
 def get_fiberassign_dir():
     fadir = os.environ.get('DOS_DESI_TILES', None)
     if fadir is None:
@@ -490,6 +546,32 @@ class NTS():
             if elrange is not None:
                 self.scheduler.in_night_pool &= (
                     (el >= elrange[0]) & (el <= elrange[1]))
+
+        shutter_up = shutter_raised(conditions.get('shutter_lower', None))
+        if conditions.get('shutter_lower', None) is None:
+            self.log.warning('Lower dome shutter state unknown; '
+                             'assuming lowered.')
+        if shutter_up:
+            # Check the pointing center over the whole first segment (at most
+            # one cosmic split), not just at the start: the field keeps
+            # setting while it tracks. Later segments are checked by the ETC
+            # at each split.
+            pool = np.flatnonzero(self.scheduler.in_night_pool)
+            lstnow = (self.scheduler.LST0 +
+                      self.scheduler.dLST*(mjd - self.scheduler.MJD0))
+            ha = lstnow - self.scheduler.tiles.tileRA[pool]
+            ha = ((ha + 180) % 360) - 180
+            dha = (self.scheduler.dLST *
+                   self.config.cosmic_ray_split().to(u.day).value)
+            ok = shutter_limit_ok(
+                ha, self.scheduler.tiles.tileDEC[pool],
+                self.config.location.latitude().to(u.deg).value, dha)
+            self.scheduler.in_night_pool[pool[~ok]] = False
+            self.log.info(
+                'Lower dome shutter raised (shutter_lower={}): '
+                'removed {} of {} tiles.'.format(
+                    conditions.get('shutter_lower', None),
+                    np.count_nonzero(~ok), len(pool)))
 
         program = exposure.get('program', None)
 
